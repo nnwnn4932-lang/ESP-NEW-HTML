@@ -1,0 +1,473 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>HUD Táctico - Visión Nocturna y Escaneo Avanzado</title>
+
+    <!-- Dependencias de MediaPipe -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/pose/pose.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js" crossorigin="anonymous"></script>
+
+    <!-- CSS propio -->
+    <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+    <h2>[TACTICAL HUD] Visión Nocturna & Escaneo Biométrico</h2>
+
+    <div class="container">
+        <video class="input_video" autoplay playsinline muted></video>
+        <canvas class="output_canvas" width="640" height="480"></canvas>
+    </div>
+
+    <div id="status">Presiona "Activar Sistema Táctico"</div>
+
+    <div class="controls">
+        <button id="startCameraBtn">Activar Sistema Táctico</button>
+        <button id="switchCamera" style="display:none;">Cambiar Cámara</button>
+        <button id="nvgBtn" class="active" style="display:inline-block;">Visión Nocturna: ON</button>
+    </div>
+
+    <!-- JavaScript propio -->
+    <script src="script.js"></script>
+</body>
+</html>
+body {
+    margin: 0;
+    padding: 10px;
+    background-color: #030803;
+    color: #00ff33;
+    font-family: 'Courier New', Courier, monospace;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    min-height: 100vh;
+    box-sizing: border-box;
+    overflow-x: hidden;
+}
+
+h2 {
+    margin: 0 0 8px 0;
+    font-size: 1rem;
+    text-align: center;
+    text-shadow: 0 0 10px rgba(0, 255, 51, 0.8);
+    letter-spacing: 1px;
+}
+
+.container {
+    position: relative;
+    width: 100%;
+    max-width: 640px;
+    aspect-ratio: 4 / 3;
+    background: #000;
+    border: 2px solid #00ff33;
+    border-radius: 8px;
+    overflow: hidden;
+    box-shadow: 0 0 30px rgba(0, 255, 51, 0.4), inset 0 0 15px rgba(0, 255, 51, 0.2);
+}
+
+video {
+    display: none;
+}
+
+canvas {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
+    transform: scaleX(-1);
+}
+
+.controls {
+    margin-top: 12px;
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+    justify-content: center;
+}
+
+button {
+    background-color: #001a00;
+    color: #00ff33;
+    border: 1px solid #00ff33;
+    padding: 8px 16px;
+    font-size: 0.9rem;
+    font-family: 'Courier New', Courier, monospace;
+    font-weight: bold;
+    border-radius: 4px;
+    cursor: pointer;
+    transition: all 0.2s ease;
+    box-shadow: 0 0 5px rgba(0, 255, 51, 0.3);
+}
+
+button:active {
+    transform: scale(0.96);
+}
+
+button:hover {
+    background-color: #00ff33;
+    color: #000;
+    box-shadow: 0 0 15px #00ff33;
+}
+
+#nvgBtn.active {
+    background-color: #00ff33;
+    color: #000;
+    box-shadow: 0 0 20px #00ff33;
+}
+
+#status {
+    margin-top: 6px;
+    font-size: 0.8rem;
+    color: #88ff88;
+    text-align: center;
+    text-shadow: 0 0 5px rgba(0, 255, 51, 0.4);
+}
+// ==================== REFERENCIAS DOM ====================
+const videoElement = document.getElementsByClassName('input_video')[0];
+const canvasElement = document.getElementsByClassName('output_canvas')[0];
+const canvasCtx = canvasElement.getContext('2d', { willReadFrequently: true });
+const startBtn = document.getElementById('startCameraBtn');
+const switchButton = document.getElementById('switchCamera');
+const nvgBtn = document.getElementById('nvgBtn');
+const statusDiv = document.getElementById('status');
+
+// ==================== ESTADO GLOBAL ====================
+let usingFrontCamera = true;
+let nvgActive = true;
+let pose = null;
+let faceMesh = null;
+let currentStream = null;
+let isRunning = false;
+
+let latestPoseResults = null;
+let latestFaceResults = null;
+
+let scanY = 0;
+let scanDirection = 1;
+
+// ==================== INICIALIZACIÓN DE MODELOS ====================
+function initModels() {
+    if (!pose) {
+        pose = new Pose({
+            locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/pose/${file}`
+        });
+        pose.setOptions({
+            modelComplexity: 1,
+            smoothLandmarks: true,
+            enableSegmentation: false,
+            minDetectionConfidence: 0.5,
+            minTrackingConfidence: 0.5
+        });
+        pose.onResults(results => { latestPoseResults = results; renderHUD(); });
+    }
+
+    if (!faceMesh) {
+        faceMesh = new FaceMesh({
+            locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`
+        });
+        faceMesh.setOptions({
+            maxNumFaces: 1,
+            refineLandmarks: true,
+            minDetectionConfidence: 0.5,
+            minTrackingConfidence: 0.5
+        });
+        faceMesh.onResults(results => { latestFaceResults = results; });
+    }
+}
+
+// ==================== RENDERIZADO DEL HUD ====================
+function renderHUD() {
+    if (!isRunning) return;
+    canvasCtx.save();
+    canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+
+    // Dibujar el fotograma de la cámara
+    if (latestPoseResults && latestPoseResults.image) {
+        canvasCtx.drawImage(latestPoseResults.image, 0, 0, canvasElement.width, canvasElement.height);
+    }
+
+    // --- FILTRO VISIÓN NOCTURNA ---
+    if (nvgActive) {
+        let imgData = canvasCtx.getImageData(0, 0, canvasElement.width, canvasElement.height);
+        let data = imgData.data;
+        for (let i = 0; i < data.length; i += 4) {
+            let r = data[i],
+                g = data[i + 1],
+                b = data[i + 2];
+            let brightness = (r * 0.299 + g * 0.587 + b * 0.114) * 2.3;
+            data[i] = 0;
+            data[i + 1] = Math.min(255, brightness + 35);
+            data[i + 2] = 15;
+        }
+        canvasCtx.putImageData(imgData, 0, 0);
+
+        // Scanlines
+        canvasCtx.fillStyle = 'rgba(0, 255, 51, 0.04)';
+        for (let y = 0; y < canvasElement.height; y += 4) {
+            canvasCtx.fillRect(0, y, canvasElement.width, 2);
+        }
+    }
+
+    // --- RENDERIZADO DE CARA (HOLOGRAMA) ---
+    if (latestFaceResults && latestFaceResults.multiFaceLandmarks) {
+        for (const landmarks of latestFaceResults.multiFaceLandmarks) {
+            // Bounding box
+            let minX = 1,
+                maxX = 0,
+                minY = 1,
+                maxY = 0;
+            for (const pt of landmarks) {
+                if (pt.x < minX) minX = pt.x;
+                if (pt.x > maxX) maxX = pt.x;
+                if (pt.y < minY) minY = pt.y;
+                if (pt.y > maxY) maxY = pt.y;
+            }
+
+            const fx = minX * canvasElement.width - 20;
+            const fy = minY * canvasElement.height - 30;
+            const fw = (maxX - minX) * canvasElement.width + 40;
+            const fh = (maxY - minY) * canvasElement.height + 50;
+
+            // Marco holográfico
+            canvasCtx.shadowColor = '#00ffff';
+            canvasCtx.shadowBlur = 15;
+            canvasCtx.strokeStyle = '#00ffff';
+            canvasCtx.lineWidth = 2;
+            canvasCtx.strokeRect(fx, fy, fw, fh);
+            canvasCtx.shadowBlur = 0;
+
+            // Esquinas decorativas
+            const cornerLen = 12;
+            canvasCtx.strokeStyle = '#00ffff';
+            canvasCtx.lineWidth = 2;
+            // superior izquierda
+            canvasCtx.beginPath();
+            canvasCtx.moveTo(fx, fy + cornerLen);
+            canvasCtx.lineTo(fx, fy);
+            canvasCtx.lineTo(fx + cornerLen, fy);
+            canvasCtx.stroke();
+            // superior derecha
+            canvasCtx.beginPath();
+            canvasCtx.moveTo(fx + fw - cornerLen, fy);
+            canvasCtx.lineTo(fx + fw, fy);
+            canvasCtx.lineTo(fx + fw, fy + cornerLen);
+            canvasCtx.stroke();
+            // inferior izquierda
+            canvasCtx.beginPath();
+            canvasCtx.moveTo(fx, fy + fh - cornerLen);
+            canvasCtx.lineTo(fx, fy + fh);
+            canvasCtx.lineTo(fx + cornerLen, fy + fh);
+            canvasCtx.stroke();
+            // inferior derecha
+            canvasCtx.beginPath();
+            canvasCtx.moveTo(fx + fw - cornerLen, fy + fh);
+            canvasCtx.lineTo(fx + fw, fy + fh);
+            canvasCtx.lineTo(fx + fw, fy + fh - cornerLen);
+            canvasCtx.stroke();
+
+            // Etiqueta parpadeante
+            const time = Date.now() / 500;
+            const alpha = 0.6 + 0.4 * Math.sin(time);
+            canvasCtx.globalAlpha = alpha;
+            canvasCtx.font = 'bold 11px Courier New';
+            canvasCtx.fillStyle = '#00ffff';
+            canvasCtx.shadowColor = '#00ffff';
+            canvasCtx.shadowBlur = 10;
+            canvasCtx.fillText('▸ BIOMETRIC SCAN [ACTIVE]', fx + 8, fy - 8);
+            canvasCtx.shadowBlur = 0;
+            canvasCtx.globalAlpha = 1.0;
+
+            // Contador de puntos
+            canvasCtx.font = '10px Courier New';
+            canvasCtx.fillStyle = '#00ffff';
+            canvasCtx.fillText(`LANDMARKS: ${landmarks.length}`, fx + 8, fy + fh + 16);
+
+            // Malla facial (wireframe)
+            if (window.FaceMesh && window.FaceMesh.FACEMESH_TESSELATION) {
+                const connections = window.FaceMesh.FACEMESH_TESSELATION;
+                canvasCtx.strokeStyle = '#00ffff';
+                canvasCtx.lineWidth = 0.8;
+                canvasCtx.shadowColor = '#00ffff';
+                canvasCtx.shadowBlur = 6;
+                for (const [i, j] of connections) {
+                    const p1 = landmarks[i];
+                    const p2 = landmarks[j];
+                    if (p1 && p2) {
+                        canvasCtx.beginPath();
+                        canvasCtx.moveTo(p1.x * canvasElement.width, p1.y * canvasElement.height);
+                        canvasCtx.lineTo(p2.x * canvasElement.width, p2.y * canvasElement.height);
+                        canvasCtx.stroke();
+                    }
+                }
+                canvasCtx.shadowBlur = 0;
+            }
+
+            // Puntos brillantes
+            canvasCtx.fillStyle = '#00ffff';
+            canvasCtx.shadowColor = '#00ffff';
+            canvasCtx.shadowBlur = 8;
+            for (let i = 0; i < landmarks.length; i += 3) {
+                const pt = landmarks[i];
+                if (pt) {
+                    canvasCtx.beginPath();
+                    canvasCtx.arc(pt.x * canvasElement.width, pt.y * canvasElement.height, 1.5, 0, 2 * Math.PI);
+                    canvasCtx.fill();
+                }
+            }
+            canvasCtx.shadowBlur = 0;
+
+            // Línea de escaneo dinámica
+            scanY += 1.2 * scanDirection;
+            if (scanY > canvasElement.height - 10 || scanY < 10) {
+                scanDirection *= -1;
+            }
+            const grad = canvasCtx.createLinearGradient(0, scanY - 10, 0, scanY + 10);
+            grad.addColorStop(0, 'rgba(0, 255, 255, 0)');
+            grad.addColorStop(0.3, 'rgba(0, 255, 255, 0.6)');
+            grad.addColorStop(0.5, 'rgba(0, 255, 255, 1)');
+            grad.addColorStop(0.7, 'rgba(0, 255, 255, 0.6)');
+            grad.addColorStop(1, 'rgba(0, 255, 255, 0)');
+            canvasCtx.fillStyle = grad;
+            canvasCtx.fillRect(0, scanY - 10, canvasElement.width, 20);
+            canvasCtx.strokeStyle = '#00ffff';
+            canvasCtx.lineWidth = 1.5;
+            canvasCtx.shadowColor = '#00ffff';
+            canvasCtx.shadowBlur = 12;
+            canvasCtx.beginPath();
+            canvasCtx.moveTo(0, scanY);
+            canvasCtx.lineTo(canvasElement.width, scanY);
+            canvasCtx.stroke();
+            canvasCtx.shadowBlur = 0;
+        }
+    }
+
+    // --- RENDERIZADO DE POSE (ESQUELETO Y CAJAS) ---
+    if (latestPoseResults && latestPoseResults.poseLandmarks) {
+        const lm = latestPoseResults.poseLandmarks;
+
+        // Dibujar conexiones y puntos del esqueleto
+        canvasCtx.strokeStyle = '#00ff33';
+        canvasCtx.lineWidth = 2;
+        drawConnectors(canvasCtx, lm, POSE_CONNECTIONS, { color: '#00ff33', lineWidth: 2 });
+        drawLandmarks(canvasCtx, lm, { color: '#ff3366', lineWidth: 1, radius: 2 });
+
+        // Cajas y etiquetas de antebrazos
+        const rightWrist = lm[16],
+            rightElbow = lm[14];
+        const leftWrist = lm[15],
+            leftElbow = lm[13];
+
+        if (rightWrist && rightElbow) {
+            let rx = Math.min(rightWrist.x, rightElbow.x) * canvasElement.width - 30;
+            let ry = Math.min(rightWrist.y, rightElbow.y) * canvasElement.height - 30;
+            let rw = Math.abs(rightWrist.x - rightElbow.x) * canvasElement.width + 60;
+            let rh = 80;
+
+            canvasCtx.strokeStyle = '#ff3333';
+            canvasCtx.lineWidth = 2;
+            canvasCtx.strokeRect(rx, ry, rw, rh);
+
+            canvasCtx.font = 'bold 12px Courier New';
+            canvasCtx.fillStyle = '#00ff33';
+            canvasCtx.fillText("right forearm", rx, ry - 6);
+            canvasCtx.fillText("6 tattoos on the object's body", rx, ry + rh + 16);
+        }
+
+        if (leftWrist && leftElbow) {
+            let lx = Math.min(leftWrist.x, leftElbow.x) * canvasElement.width - 30;
+            let ly = Math.min(leftWrist.y, leftElbow.y) * canvasElement.height - 30;
+            let lw = Math.abs(leftWrist.x - leftElbow.x) * canvasElement.width + 60;
+            let lh = 80;
+
+            canvasCtx.strokeStyle = '#ff3333';
+            canvasCtx.lineWidth = 2;
+            canvasCtx.strokeRect(lx, ly, lw, lh);
+
+            canvasCtx.font = 'bold 12px Courier New';
+            canvasCtx.fillStyle = '#00ff33';
+            canvasCtx.fillText("left forearm", lx, ly - 6);
+            canvasCtx.fillText("6 tattoos on the suwmers", lx, ly + lh + 16);
+        }
+    }
+
+    canvasCtx.restore();
+}
+
+// ==================== BUCLE DE PREDICCIÓN ====================
+async function predictionLoop() {
+    if (!isRunning) return;
+    if (videoElement.readyState >= 2) {
+        await pose.send({ image: videoElement });
+        await faceMesh.send({ image: videoElement });
+    }
+    requestAnimationFrame(predictionLoop);
+}
+
+// ==================== CONTROL DE CÁMARA ====================
+async function startCamera() {
+    statusDiv.innerText = "Calibrando sensores tácticos...";
+    initModels();
+
+    if (currentStream) {
+        currentStream.getTracks().forEach(track => track.stop());
+    }
+
+    isRunning = false;
+    canvasElement.style.transform = usingFrontCamera ? 'scaleX(-1)' : 'scaleX(1)';
+
+    const constraints = {
+        video: {
+            facingMode: usingFrontCamera ? 'user' : 'environment',
+            width: { ideal: 640 },
+            height: { ideal: 480 }
+        },
+        audio: false
+    };
+
+    try {
+        currentStream = await navigator.mediaDevices.getUserMedia(constraints);
+        videoElement.srcObject = currentStream;
+
+        await new Promise((resolve) => {
+            videoElement.onloadedmetadata = () => {
+                videoElement.play();
+                resolve();
+            };
+        });
+
+        isRunning = true;
+        predictionLoop();
+
+        statusDiv.innerText = "Sistema de Escaneo Operativo";
+        startBtn.style.display = 'none';
+        switchButton.style.display = 'inline-block';
+        nvgBtn.style.display = 'inline-block';
+
+    } catch (err) {
+        console.error(err);
+        statusDiv.innerText = "Error: Concede permisos de cámara.";
+    }
+}
+
+// ==================== EVENTOS ====================
+startBtn.addEventListener('click', startCamera);
+
+switchButton.addEventListener('click', () => {
+    usingFrontCamera = !usingFrontCamera;
+    startCamera();
+});
+
+nvgBtn.addEventListener('click', () => {
+    nvgActive = !nvgActive;
+    if (nvgActive) {
+        nvgBtn.innerText = "Visión Nocturna: ON";
+        nvgBtn.classList.add('active');
+    } else {
+        nvgBtn.innerText = "Visión Nocturna: OFF";
+        nvgBtn.classList.remove('active');
+    }
+});
